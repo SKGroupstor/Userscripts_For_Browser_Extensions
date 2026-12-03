@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SK Page to Custom PDF
 // @namespace    skgroups
-// @version      1.0
+// @version      1.1
 // @description  Make a custom PDF of any web page: click parts of the page to remove them, keep only one section, edit text, add page breaks and a title/notes block, choose paper size, then save as PDF. Everything is previewed on the live page before you finish.
 // @match        *://*/*
 // @noframes
@@ -14,6 +14,8 @@
 // @downloadURL  https://raw.githubusercontent.com/SKGroupstor/Userscripts_For_Browser_Extensions/main/scripts/productivity/sk-page-to-custom-pdf.user.js
 // ==/UserScript==
 
+// SHORTCUTS: R or Delete = remove, K = keep only, + = bigger, - = smaller, E = edit text, B = page break, U or Ctrl+Z = undo, Esc = deselect/close.
+//            Hold Ctrl (Cmd on Mac) while clicking to select several parts at once.
 // HOW IT WORKS
 //  1. On any page, tap the bright green "PDF IT" button (bottom-left), or press Alt+Shift+E, or use the userscript menu item "Custom PDF".
 //  2. A toolbar appears. Click anything on the page to select it (blue outline). Then use the toolbar:
@@ -64,10 +66,11 @@
 
   let active = false;
   let selected = null;
-  let selStack = [];       // elements we came from when pressing "Bigger"
+  let sel = [];            // all selected elements (Ctrl/Cmd+click adds more)
+  let selStack = [];       // previous selections, for "Smaller"
   let hoverEl = null;
   const undoStack = [];
-  let bar = null, optPanel = null, selBox = null, hoverBox = null, styleEl = null, fab = null, titleBlock = null, selLabel = null, info = null;
+  let bar = null, optPanel = null, selBoxes = [], hoverBox = null, styleEl = null, fab = null, titleBlock = null, selLabel = null, info = null;
   let origTitle = '';
 
   const WSRE = new RegExp('[' + String.fromCharCode(32, 9, 10, 13) + ']+', 'g');
@@ -172,32 +175,58 @@
     box.style.left = r.left + 'px'; box.style.top = r.top + 'px';
     box.style.width = Math.max(r.width, 2) + 'px'; box.style.height = Math.max(r.height, 2) + 'px';
   }
+  function makeSelBox() {
+    const b = mk('div', 'position:fixed;pointer-events:none;z-index:2147483646;border:2px solid #0a84ff;background:rgba(10,132,255,.12);box-sizing:border-box;display:none');
+    b.setAttribute('data-skpdf-ui', '1');
+    document.documentElement.appendChild(b);
+    return b;
+  }
   function refreshBoxes() {
-    place(selBox, selected);
-    place(hoverBox, hoverEl && hoverEl !== selected ? hoverEl : null);
-    if (selLabel) selLabel.textContent = selected ? 'Selected: ' + label(selected) : 'Click a part of the page to select it';
+    if (active) {
+      while (selBoxes.length < sel.length) selBoxes.push(makeSelBox());
+      while (selBoxes.length > sel.length) selBoxes.pop().remove();
+      sel.forEach((el, i) => place(selBoxes[i], el));
+    }
+    place(hoverBox, hoverEl && sel.indexOf(hoverEl) < 0 ? hoverEl : null);
+    if (selLabel) selLabel.textContent = sel.length > 1 ? sel.length + ' parts selected (Ctrl+click adds or removes)' : selected ? 'Selected: ' + label(selected) : 'Click a part of the page. Hold Ctrl and click to select several.';
     updateButtons();
   }
   let raf = 0;
   const schedule = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; refreshBoxes(); }); };
 
-  function select(el) {
-    selected = el && pickable(el) ? el : null;
+  function setSel(list) {
+    sel = list;
+    selected = sel.length ? sel[sel.length - 1] : null;
+  }
+  function select(el, add) {
+    if (!el || !pickable(el)) {
+      if (!add) setSel([]);
+    } else if (add) {
+      const i = sel.indexOf(el);
+      setSel(i >= 0 ? sel.filter(x => x !== el) : sel.concat([el]));
+    } else {
+      setSel([el]);
+    }
     selStack = [];
     refreshBoxes();
   }
   function bigger() {
-    if (!selected) return;
-    let p = selected.parentElement;
-    while (p && !pickable(p)) { if (p === document.body || p === document.documentElement) return; p = p.parentElement; }
-    if (!p) return;
-    selStack.push(selected);
-    selected = p;
+    if (!sel.length) return;
+    const next = [];
+    sel.forEach(e => {
+      let p = e.parentElement;
+      while (p && !pickable(p)) { if (p === document.body || p === document.documentElement) { p = null; break; } p = p.parentElement; }
+      const t = p || e;
+      if (next.indexOf(t) < 0) next.push(t);
+    });
+    if (next.length === sel.length && next.every((x, i) => x === sel[i])) return;
+    selStack.push(sel);
+    setSel(next);
     refreshBoxes();
   }
   function smaller() {
     if (!selStack.length) return;
-    selected = selStack.pop();
+    setSel(selStack.pop());
     refreshBoxes();
   }
 
@@ -208,24 +237,24 @@
     return () => el.removeAttribute('data-skpdf-hide');
   }
   function doRemove() {
-    if (!selected) return;
-    const u = hideEl(selected);
-    if (u) undoStack.push(u);
+    if (!sel.length) return;
+    const undos = sel.map(hideEl).filter(Boolean);
+    if (undos.length) undoStack.push(() => undos.forEach(u => u()));
     select(null);
   }
   function doKeepOnly() {
-    if (!selected) return;
+    if (!sel.length) return;
+    const keeps = new Set();
+    sel.forEach(e => { let n = e; while (n && n !== document.documentElement) { keeps.add(n); n = n.parentElement; } });
     const undos = [];
-    let node = selected;
-    while (node && node !== document.body && node.parentElement) {
-      const parent = node.parentElement;
-      Array.prototype.forEach.call(parent.children, sib => {
-        if (sib === node || !pickable(sib) || sib.hasAttribute('data-skpdf-hide')) return;
+    keeps.forEach(n => {
+      if (n === document.body || !n.parentElement) return;
+      Array.prototype.forEach.call(n.parentElement.children, sib => {
+        if (keeps.has(sib) || !pickable(sib) || sib.hasAttribute('data-skpdf-hide')) return;
         const u = hideEl(sib);
         if (u) undos.push(u);
       });
-      node = parent;
-    }
+    });
     if (undos.length) undoStack.push(() => undos.forEach(u => u()));
     refreshBoxes();
   }
@@ -243,15 +272,12 @@
     refreshBoxes();
   }
   function doBreak() {
-    if (!selected) return;
-    const el = selected;
-    if (el.hasAttribute('data-skpdf-break')) {
-      el.removeAttribute('data-skpdf-break');
-      undoStack.push(() => el.setAttribute('data-skpdf-break', '1'));
-    } else {
-      el.setAttribute('data-skpdf-break', '1');
-      undoStack.push(() => el.removeAttribute('data-skpdf-break'));
-    }
+    if (!sel.length) return;
+    const list = sel.slice();
+    const allHave = list.every(e => e.hasAttribute('data-skpdf-break'));
+    const before = list.map(e => e.hasAttribute('data-skpdf-break'));
+    list.forEach(e => { if (allHave) e.removeAttribute('data-skpdf-break'); else e.setAttribute('data-skpdf-break', '1'); });
+    undoStack.push(() => list.forEach((e, i) => { if (before[i]) e.setAttribute('data-skpdf-break', '1'); else e.removeAttribute('data-skpdf-break'); }));
     refreshBoxes();
   }
   function doUndo() {
@@ -296,7 +322,7 @@
     if (inEditable(t)) return; // typing / placing the caret
     e.preventDefault();
     e.stopPropagation();
-    if (pickable(t)) select(t);
+    if (pickable(t)) select(t, e.ctrlKey || e.metaKey);
   }
   function onMove(e) {
     const t = e.target;
@@ -306,12 +332,21 @@
   function onKey(e) {
     if (!active) return;
     const typing = inEditable(document.activeElement) || /^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement || {}).tagName || '');
-    if (e.key === 'Escape') { e.preventDefault(); if (selected) select(null); else exit(); return; }
+    if (e.key === 'Escape') { e.preventDefault(); if (sel.length) select(null); else exit(); return; }
     if (typing) return;
-    if ((e.key === 'Delete' || e.key === 'Backspace') && selected) { e.preventDefault(); doRemove(); }
-    else if (e.key === 'ArrowUp' && selected) { e.preventDefault(); bigger(); }
-    else if (e.key === 'ArrowDown' && selected) { e.preventDefault(); smaller(); }
-    else if ((e.ctrlKey || e.metaKey) && (e.key === 'z' || e.key === 'Z')) { e.preventDefault(); doUndo(); }
+    const mod = e.ctrlKey || e.metaKey || e.altKey;
+    if (mod) {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'z' || e.key === 'Z')) { e.preventDefault(); doUndo(); }
+      return;
+    }
+    const k = e.key;
+    if (k === 'r' || k === 'R' || k === 'Delete' || k === 'Backspace') { if (sel.length) { e.preventDefault(); doRemove(); } }
+    else if (k === 'k' || k === 'K') { if (sel.length) { e.preventDefault(); doKeepOnly(); } }
+    else if (k === '+' || k === '=' || k === 'ArrowUp') { if (sel.length) { e.preventDefault(); bigger(); } }
+    else if (k === '-' || k === '_' || k === 'ArrowDown') { if (selStack.length) { e.preventDefault(); smaller(); } }
+    else if (k === 'e' || k === 'E') { if (selected) { e.preventDefault(); doEdit(); } }
+    else if (k === 'b' || k === 'B') { if (sel.length) { e.preventDefault(); doBreak(); } }
+    else if (k === 'u' || k === 'U') { e.preventDefault(); doUndo(); }
   }
 
   // ---------- UI ----------
@@ -326,11 +361,11 @@
   function updateButtons() {
     ['remove', 'keep', 'bigger', 'smaller', 'edit', 'brk'].forEach(k => {
       const b = btns[k]; if (!b) return;
-      const on = k === 'smaller' ? selStack.length > 0 : !!selected;
+      const on = k === 'smaller' ? selStack.length > 0 : k === 'edit' ? !!selected : sel.length > 0;
       b.disabled = !on; b.style.opacity = on ? '1' : '.4';
     });
     if (btns.undo) { btns.undo.disabled = !undoStack.length; btns.undo.style.opacity = undoStack.length ? '1' : '.4'; }
-    if (btns.brk && selected) btns.brk.textContent = selected.hasAttribute('data-skpdf-break') ? 'Remove break' : 'Page break';
+    if (btns.brk) btns.brk.textContent = sel.length && sel.every(e => e.hasAttribute('data-skpdf-break')) ? 'Remove break (B)' : 'Page break (B)';
   }
 
   function buildBar() {
@@ -340,13 +375,13 @@
     info = mk('div', 'color:#34c759;font-size:11px;margin:2px 4px;min-height:0');
     const row = mk('div');
     row.append(
-      tbtn('remove', 'Remove', doRemove, '#ff3b30'),
-      tbtn('keep', 'Keep only', doKeepOnly, '#ff9500'),
-      tbtn('bigger', 'Bigger ▲', bigger),
-      tbtn('smaller', 'Smaller ▼', smaller),
-      tbtn('edit', 'Edit text', doEdit),
-      tbtn('brk', 'Page break', doBreak),
-      tbtn('undo', 'Undo', doUndo),
+      tbtn('remove', 'Remove (R)', doRemove, '#ff3b30'),
+      tbtn('keep', 'Keep only (K)', doKeepOnly, '#ff9500'),
+      tbtn('bigger', 'Bigger (+)', bigger),
+      tbtn('smaller', 'Smaller (-)', smaller),
+      tbtn('edit', 'Edit text (E)', doEdit),
+      tbtn('brk', 'Page break (B)', doBreak),
+      tbtn('undo', 'Undo (U)', doUndo),
       tbtn('reset', 'Reset', () => { if (confirm('Put the whole page back as it was?')) doReset(); }),
       tbtn('opts', 'Options', toggleOpts, '#5856d6'),
       tbtn('move', '⇅', () => { opts.bar = opts.bar === 'top' ? 'bottom' : 'top'; saveOpts(); placeBar(); }),
@@ -459,11 +494,9 @@
     styleEl.setAttribute('data-skpdf-ui', '1');
     document.head.appendChild(styleEl);
     applyCss();
-    selBox = mk('div', 'position:fixed;pointer-events:none;z-index:2147483646;border:2px solid #0a84ff;background:rgba(10,132,255,.12);box-sizing:border-box;display:none');
-    selBox.setAttribute('data-skpdf-ui', '1');
     hoverBox = mk('div', 'position:fixed;pointer-events:none;z-index:2147483645;border:1px dashed #0a84ff;box-sizing:border-box;display:none');
     hoverBox.setAttribute('data-skpdf-ui', '1');
-    document.documentElement.append(selBox, hoverBox);
+    document.documentElement.append(hoverBox);
     if (!bar) buildBar();
     bar.style.display = 'block';
     info.textContent = '';
@@ -497,8 +530,10 @@
     });
     clearFloating();
     if (titleBlock) { titleBlock.remove(); titleBlock = null; }
-    [selBox, hoverBox, styleEl].forEach(e => e && e.remove());
-    selBox = hoverBox = styleEl = null;
+    selBoxes.forEach(b => b.remove());
+    selBoxes = [];
+    [hoverBox, styleEl].forEach(e => e && e.remove());
+    hoverBox = styleEl = null;
     if (bar) bar.style.display = 'none';
     if (optPanel) optPanel.style.display = 'none';
     document.documentElement.classList.remove('skpdf-on');
@@ -519,5 +554,5 @@
   document.addEventListener('keydown', e => { if (e.altKey && e.shiftKey && (e.key === 'E' || e.key === 'e')) { e.preventDefault(); toggle(); } });
 
   // exposed for tests
-  W.__skCustomPdf = { enter, exit, select, doRemove, doKeepOnly, doBreak, doEdit, doUndo, doReset, bigger, smaller, finish, opts, page, buildCss, get selected() { return selected; } };
+  W.__skCustomPdf = { enter, exit, select, doRemove, doKeepOnly, doBreak, doEdit, doUndo, doReset, bigger, smaller, finish, opts, page, buildCss, get selected() { return selected; }, get count() { return sel.length; } };
 })();
