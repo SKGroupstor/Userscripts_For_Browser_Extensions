@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SK Page to Custom PDF
 // @namespace    skgroups
-// @version      1.1
+// @version      1.2
 // @description  Make a custom PDF of any web page: click parts of the page to remove them, keep only one section, edit text, add page breaks and a title/notes block, choose paper size, then save as PDF. Everything is previewed on the live page before you finish.
 // @match        *://*/*
 // @noframes
@@ -9,12 +9,16 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
+// @grant        GM_setClipboard
 // @grant        unsafeWindow
 // @updateURL    https://raw.githubusercontent.com/SKGroupstor/Userscripts_For_Browser_Extensions/main/scripts/productivity/sk-page-to-custom-pdf.user.js
 // @downloadURL  https://raw.githubusercontent.com/SKGroupstor/Userscripts_For_Browser_Extensions/main/scripts/productivity/sk-page-to-custom-pdf.user.js
 // ==/UserScript==
 
-// SHORTCUTS: R or Delete = remove, K = keep only, + = bigger, - = smaller, E = edit text, B = page break, U or Ctrl+Z = undo, Esc = deselect/close.
+// GOOGLE SHEET: "Google Sheet (S)" turns the page (or only the parts you selected) into a spreadsheet. Tables become rows and columns.
+//   It copies the data and opens a new blank Google Sheet; click cell A1 and press Ctrl+V. "CSV (C)" downloads a .csv file instead.
+//   If nothing in the selection is a table, each line of the selected text becomes a row (columns split on tabs or 2+ spaces).
+// SHORTCUTS: S = Google Sheet, C = CSV, R or Delete = remove, K = keep only, + = bigger, - = smaller, E = edit text, B = page break, U or Ctrl+Z = undo, Esc = deselect/close.
 //            Hold Ctrl (Cmd on Mac) while clicking to select several parts at once.
 // HOW IT WORKS
 //  1. On any page, tap the bright green "PDF IT" button (bottom-left), or press Alt+Shift+E, or use the userscript menu item "Custom PDF".
@@ -73,6 +77,8 @@
   let bar = null, optPanel = null, selBoxes = [], hoverBox = null, styleEl = null, fab = null, titleBlock = null, selLabel = null, info = null;
   let origTitle = '';
 
+  const NLC = String.fromCharCode(10), TABC = String.fromCharCode(9);
+  const TABRE = new RegExp('[' + TABC + ']| {2,}');
   const WSRE = new RegExp('[' + String.fromCharCode(32, 9, 10, 13) + ']+', 'g');
   const clean = s => String(s == null ? '' : s).replace(WSRE, ' ').trim();
   function mk(tag, css, text) {
@@ -291,6 +297,105 @@
     select(null);
   }
 
+  // ---------- spreadsheet export ----------
+  const rawText = c => (typeof c.innerText === 'string' && c.innerText ? c.innerText : (c.textContent || ''));
+  const cellText = c => clean(rawText(c));
+  const ourHidden = el => !!(el.closest && el.closest('[data-skpdf-hide],[data-skpdf-fixed],[data-skpdf-ui]'));
+  function tableRows(t) {
+    const rows = [];
+    Array.prototype.forEach.call(t.querySelectorAll('tr'), tr => {
+      if (tr.closest('table') !== t || ourHidden(tr)) return;
+      const row = [];
+      Array.prototype.forEach.call(tr.children, c => {
+        if (!/^(TD|TH)$/.test(c.tagName) || ourHidden(c)) return;
+        row.push(cellText(c));
+        const span = Math.min(parseInt(c.getAttribute('colspan'), 10) || 1, 50);
+        for (let i = 1; i < span; i++) row.push('');
+      });
+      if (row.some(x => x !== '')) rows.push(row);
+    });
+    return rows;
+  }
+  function collectData() {
+    const roots = sel.length ? sel : [document.body];
+    let tables = [];
+    roots.forEach(r => {
+      if (r.tagName === 'TABLE') tables.push(r);
+      Array.prototype.forEach.call(r.querySelectorAll('table'), t => tables.push(t));
+    });
+    tables = tables.filter((t, i) => tables.indexOf(t) === i && !ourHidden(t) && !tables.some(o => o !== t && o.contains(t)));
+    let out = [];
+    let used = 0;
+    tables.forEach(t => {
+      const rows = tableRows(t);
+      if (!rows.length) return;
+      if (out.length) out.push([]);
+      out = out.concat(rows);
+      used++;
+    });
+    if (out.length) return { rows: out, kind: 'table', n: used };
+    if (sel.length) {
+      sel.forEach(r => {
+        rawText(r).split(NLC).forEach(line => {
+          const l = line.trim();
+          if (l) out.push(l.split(TABRE).map(x => x.trim()));
+        });
+      });
+      if (out.length) return { rows: out, kind: 'text', n: 0 };
+    }
+    return null;
+  }
+  const qTsv = v => (v.indexOf('"') >= 0 || v.indexOf(TABC) >= 0 || v.indexOf(NLC) >= 0) ? '"' + v.split('"').join('""') + '"' : v;
+  const qCsv = v => (v.indexOf('"') >= 0 || v.indexOf(',') >= 0 || v.indexOf(NLC) >= 0) ? '"' + v.split('"').join('""') + '"' : v;
+  const toTSV = rows => rows.map(r => r.map(qTsv).join(TABC)).join(NLC);
+  const toCSV = rows => rows.map(r => r.map(qCsv).join(',')).join(NLC);
+  function say(msg, bad) {
+    if (!info) return;
+    info.style.color = bad ? '#ff9f0a' : '#34c759';
+    info.textContent = msg;
+  }
+  function copyText(text) {
+    let ok = false;
+    try { if (typeof GM_setClipboard === 'function') { GM_setClipboard(text); ok = true; } } catch (e) { /* try next */ }
+    if (!ok) {
+      try {
+        const ta = mk('textarea', 'position:fixed;left:-9999px;top:0');
+        ta.setAttribute('data-skpdf-ui', '1');
+        ta.value = text;
+        document.documentElement.appendChild(ta);
+        ta.select();
+        ok = !!document.execCommand('copy');
+        ta.remove();
+      } catch (e) { /* try next */ }
+    }
+    if (!ok && navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(text).catch(() => {}); ok = true; }
+    return ok;
+  }
+  function toSheet() {
+    const d = collectData();
+    if (!d) { say('Nothing to export. Select a table or some text first (or open a page that has a table).', true); return; }
+    select(null);
+    const copied = copyText(toTSV(d.rows));
+    if (!copied) { say('Could not copy to the clipboard. Use CSV (C) instead.', true); return; }
+    say('Copied ' + d.rows.length + ' rows' + (d.kind === 'table' ? ' from ' + d.n + ' table' + (d.n === 1 ? '' : 's') : '') + '. A new Google Sheet is opening: click cell A1 and press Ctrl+V.');
+    try { W.open('https://sheets.new', '_blank'); } catch (e) { say('Copied. Open sheets.new yourself, click A1 and press Ctrl+V.', true); }
+  }
+  function toCsvFile() {
+    const d = collectData();
+    if (!d) { say('Nothing to export. Select a table or some text first (or open a page that has a table).', true); return; }
+    const name = (clean(page.title || document.title).slice(0, 60).replace(/[^a-z0-9]+/gi, '-').replace(/^-+|-+$/g, '') || 'page') + '.csv';
+    const blob = new Blob([String.fromCharCode(0xFEFF) + toCSV(d.rows)], { type: 'text/csv;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    a.setAttribute('data-skpdf-ui', '1');
+    document.documentElement.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    say('Downloaded ' + name + ' (' + d.rows.length + ' rows). Open it in Excel or import it into Google Sheets.');
+  }
+
   // ---------- finish ----------
   function finish() {
     select(null); hoverEl = null; refreshBoxes();
@@ -304,8 +409,8 @@
     document.title = t;
     const restore = () => { document.title = prev; window.removeEventListener('afterprint', restore); };
     window.addEventListener('afterprint', restore);
-    if (info) info.textContent = 'Print dialog opened. Choose "Save as PDF". You can keep editing and create it again.';
-    setTimeout(() => { try { W.print(); } catch (e) { if (info) info.textContent = 'Couldn’t open the print dialog: ' + e.message; } }, 200);
+    say('Print dialog opened. Choose "Save as PDF". You can keep editing and create it again.');
+    setTimeout(() => { try { W.print(); } catch (e) { say('Couldn’t open the print dialog: ' + e.message, true); } }, 200);
   }
 
   // ---------- events while editing ----------
@@ -347,6 +452,8 @@
     else if (k === 'e' || k === 'E') { if (selected) { e.preventDefault(); doEdit(); } }
     else if (k === 'b' || k === 'B') { if (sel.length) { e.preventDefault(); doBreak(); } }
     else if (k === 'u' || k === 'U') { e.preventDefault(); doUndo(); }
+    else if (k === 's' || k === 'S') { e.preventDefault(); toSheet(); }
+    else if (k === 'c' || k === 'C') { e.preventDefault(); toCsvFile(); }
   }
 
   // ---------- UI ----------
@@ -385,6 +492,8 @@
       tbtn('reset', 'Reset', () => { if (confirm('Put the whole page back as it was?')) doReset(); }),
       tbtn('opts', 'Options', toggleOpts, '#5856d6'),
       tbtn('move', '⇅', () => { opts.bar = opts.bar === 'top' ? 'bottom' : 'top'; saveOpts(); placeBar(); }),
+      tbtn('sheet', 'Google Sheet (S)', toSheet, '#0f9d58'),
+      tbtn('csv', 'CSV (C)', toCsvFile, '#188038'),
       tbtn('make', 'Create PDF', finish, '#34c759'),
       tbtn('close', 'Close', exit, '#636366')
     );
@@ -554,5 +663,5 @@
   document.addEventListener('keydown', e => { if (e.altKey && e.shiftKey && (e.key === 'E' || e.key === 'e')) { e.preventDefault(); toggle(); } });
 
   // exposed for tests
-  W.__skCustomPdf = { enter, exit, select, doRemove, doKeepOnly, doBreak, doEdit, doUndo, doReset, bigger, smaller, finish, opts, page, buildCss, get selected() { return selected; }, get count() { return sel.length; } };
+  W.__skCustomPdf = { enter, exit, select, doRemove, doKeepOnly, doBreak, doEdit, doUndo, doReset, bigger, smaller, finish, opts, page, buildCss, collectData, toTSV, toCSV, get selected() { return selected; }, get count() { return sel.length; } };
 })();
